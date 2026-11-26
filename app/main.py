@@ -1,18 +1,29 @@
-"""Offline ext4 image expansion API.
+"""Offline ext4 image expansion API with request coalescing.
 
 Two pre-built, unmounted ext4 images share one configurable quota.  A resize
 request states only a whole-MiB target length for a disk.  The API:
 
-  * grows the image file (sparse, via truncate) and then runs
-    ``e2fsck -f -y`` + ``resize2fs`` on it, so the ext4 capacity follows;
-  * counts an in-flight (accepted but not yet completed) disk at its *target*
-    length against the quota, and every other disk at its *actual* file length;
-  * accepts at most one job per disk at a time, but different disks run
-    concurrently whenever the quota allows it;
+  * coalesces concurrent resize requests for the *same* offline ext4 image:
+    the first accepted request opens a batching window (default 100 ms);
+    requests arriving before the window closes join one batch, and the whole
+    batch is settled by a single job -- one truncate, one ``e2fsck -f -y`` and
+    one ``resize2fs`` -- grown to the highest target any member asked for;
+  * never extends the window: later arrivals do not push the deadline;
+  * checks the shared quota per arrival against the highest target seen so
+    far.  An accepted request immediately raises the disk's reservation to
+    that maximum; a request that would overflow the quota is refused on its
+    own and does not disturb the batch or the other members;
+  * also admits smaller (but still valid) targets into an open batch;
+  * counts an in-flight (accepted but not yet completed) disk at its
+    *target* length against the quota, and every other disk at its *actual*
+    file length;
   * never accepts a request that would exceed the quota, and leaves the image
     length and ext4 capacity untouched when it refuses;
-  * responds successfully only after resize2fs has completed and the ext4
-    capacity has been re-read from the image.
+  * responds to every batch member successfully only after resize2fs has
+    completed and the ext4 capacity has been re-read; each response carries
+    that member's own requested target plus the capacity actually read back;
+  * answers new requests for the disk while the single job runs with
+    409 ``disk_busy``.
 
 Crash recovery: the pending job and its target length are persisted (SQLite)
 before the image is touched.  If the process stops after the file was
@@ -89,6 +100,7 @@ class Settings:
     crash_after_extend_for: Optional[str]  # disk id, only for the interruption demo
     command_timeout: int
     extend_delay_ms: int  # widens the in-flight window for demos/tests
+    batch_window_ms: int  # coalescing window opened by the first accepted request
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -103,7 +115,10 @@ class Settings:
         crash_for = os.environ.get("DISK_CRASH_AFTER_EXTEND") or None
         timeout = _env_int("DISK_COMMAND_TIMEOUT_SEC", 300)
         delay = _env_int("DISK_EXTEND_DELAY_MS", 0)
-        return cls(quota, data_dir, state_db, key, crash_for, timeout, delay)
+        window = _env_int("DISK_BATCH_WINDOW_MS", 100)
+        if window < 0:
+            raise RuntimeError("DISK_BATCH_WINDOW_MS must be >= 0")
+        return cls(quota, data_dir, state_db, key, crash_for, timeout, delay, window)
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +295,24 @@ class Store:
                 (job_id, target, now, disk_id),
             )
 
+    def update_pending_target(self, disk_id: str, job_id: str, target: int) -> None:
+        """Raise the persisted target of an open job (a batch grew).
+
+        The reservation is durable before the image is ever lengthened, so a
+        crash mid-window still charges the highest target accepted so far.
+        """
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE disk SET pending_target_bytes=? WHERE disk_id=? AND pending_job_id=?",
+                (target, disk_id, job_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError((disk_id, job_id))
+            self._conn.execute(
+                "UPDATE job SET target_bytes=?, updated_at=? WHERE job_id=?",
+                (target, time.time(), job_id),
+            )
+
     def finish_pending(self, disk_id: str, job_id: str, status: str, message: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
@@ -344,6 +377,35 @@ class DiskState:
         }
 
 
+@dataclass
+class _Member:
+    """One coalesced request waiting for its batch's single job."""
+
+    target: int
+    target_mib: int
+    future: asyncio.Future
+
+
+class ResizeBatch:
+    """The open coalescing window for one disk.
+
+    The first accepted request creates the batch and starts a fixed-length
+    timer.  Later arrivals join it until the deadline -- joining never moves
+    the deadline -- after which exactly one worker grows the image to the
+    highest member target and notifies every member.
+    """
+
+    def __init__(self, disk_id: str, job_id: str, first_target: int, deadline: float):
+        self.disk_id = disk_id
+        self.job_id = job_id
+        self.highest_target = first_target
+        self.deadline = deadline  # monotonic-clock instant the window closes
+        self.members: List[_Member] = []
+
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+
 class DiskResizeService:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -351,6 +413,9 @@ class DiskResizeService:
         self.lock = asyncio.Lock()  # serialises admission + quota accounting
         self.disks: Dict[str, Path] = {}
         self.tasks: Dict[str, asyncio.Task] = {}
+        # One open batching window per disk; absent once the job is running or
+        # finished.  All access happens while ``self.lock`` is held.
+        self.batches: Dict[str, ResizeBatch] = {}
 
     # -- setup -------------------------------------------------------------
 
@@ -464,8 +529,26 @@ class DiskResizeService:
 
     # -- admission -----------------------------------------------------------
 
-    async def request_resize(self, disk_id: str, target_mib: int) -> tuple[dict, asyncio.Task]:
-        """Admit (or refuse) a resize and return its payload plus worker task."""
+    @staticmethod
+    def _busy(disk_id: str, job_id: str, pending_target: Optional[int]) -> HTTPException:
+        return HTTPException(
+            status_code=409,
+            detail={
+                "error": "disk_busy",
+                "message": f"{disk_id} already has job {job_id} in flight",
+                "pending_target_mib": (pending_target // MIB) if pending_target else None,
+            },
+        )
+
+    async def request_resize(
+        self, disk_id: str, target_mib: int
+    ) -> tuple[dict, "asyncio.Future[None]"]:
+        """Admit (or refuse) one resize request.
+
+        The returned payload describes the admission; the future completes once
+        the (possibly shared) job has settled.  Several requests can share one
+        job through a :class:`ResizeBatch`, but each keeps its own target.
+        """
         target = target_mib * MIB
         async with self.lock:
             # dumpe2fs runs in a worker thread: it may wait on a per-image
@@ -474,43 +557,48 @@ class DiskResizeService:
             snap = await asyncio.to_thread(self._snapshot)
             disk = next(d for d in snap["disks"] if d.disk_id == disk_id)
 
-            if disk.pending_job_id is not None:
+            # 1) A persisted job with no live worker means the previous
+            #    process died mid-flight: only the same target may resume it.
+            if disk.pending_job_id is not None and disk_id not in self.batches:
                 running = self.tasks.get(disk_id)
-                if running is not None and not running.done():
+                if running is None or running.done():
+                    if disk.pending_target == target:
+                        # The previous service instance died mid-job; the same
+                        # target resumes it.  No batching window is involved.
+                        task = self._spawn(disk_id, disk.pending_job_id, target, resumed=True)
+                        return {
+                            "job_id": disk.pending_job_id,
+                            "disk": disk_id,
+                            "status": "accepted",
+                            "resumed": True,
+                            "batched": False,
+                            "batch_size": 1,
+                            "target_mib": target_mib,
+                        }, task
                     raise HTTPException(
                         status_code=409,
                         detail={
                             "error": "disk_busy",
-                            "message": f"{disk_id} already has job {disk.pending_job_id}"
-                            " in flight",
+                            "message": f"{disk_id} has unfinished job {disk.pending_job_id}",
                             "pending_target_mib": (
                                 disk.pending_target // MIB if disk.pending_target else None
                             ),
                         },
                     )
-                if disk.pending_target == target:
-                    # The previous service instance died mid-job; the same
-                    # target resumes it.
-                    job_id = disk.pending_job_id
-                    task = self._spawn(disk_id, job_id, target, resumed=True)
-                    return {
-                        "job_id": job_id,
-                        "disk": disk_id,
-                        "status": "accepted",
-                        "resumed": True,
-                        "target_mib": target_mib,
-                    }, task
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": "disk_busy",
-                        "message": f"{disk_id} has unfinished job {disk.pending_job_id}",
-                        "pending_target_mib": (
-                            disk.pending_target // MIB if disk.pending_target else None
-                        ),
-                    },
-                )
+                raise self._busy(disk_id, disk.pending_job_id, disk.pending_target)
 
+            # 2) The single coalesced job is already running (window closed):
+            #    new requests for this disk are told to retry later.
+            batch = self.batches.get(disk_id)
+            if batch is None:
+                running = self.tasks.get(disk_id)
+                if running is not None and not running.done():
+                    raise self._busy(
+                        disk_id, disk.pending_job_id or running.get_name(), disk.pending_target
+                    )
+
+            # 3) Semantics: only strict growth of both the file and the ext4
+            #    filesystem is a resize.
             if target <= disk.length or target <= disk.ext4_bytes:
                 raise HTTPException(
                     status_code=422,
@@ -523,10 +611,13 @@ class DiskResizeService:
                     },
                 )
 
-            # Every disk except this one is charged as it really is; this disk
-            # is charged at the requested target if accepted.
+            # 4) Quota against the highest target the batch will reach.  Every
+            #    other disk is charged as it really is.
+            projected = max(target, batch.highest_target if batch else 0)
             other_used = snap["used_bytes"] - disk.charging
-            if other_used + target > snap["quota_bytes"]:
+            if other_used + projected > snap["quota_bytes"]:
+                # Refuse this application only: an existing batch keeps its
+                # reservation and its other members are untouched.
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -535,22 +626,84 @@ class DiskResizeService:
                         "quota_mib": snap["quota_mib"],
                         "used_mib": snap["used_mib"],
                         "requested_target_mib": target_mib,
+                        "batch_highest_target_mib": (
+                            batch.highest_target // MIB if batch else None
+                        ),
                         "available_mib": (snap["quota_bytes"] - other_used) // MIB,
                     },
                 )
 
-            job_id = uuid.uuid4().hex
-            self.store.begin_pending(disk_id, job_id, target)  # durable intent first
-            task = self._spawn(disk_id, job_id, target, resumed=False)
+            loop = asyncio.get_running_loop()
+            if batch is None:
+                # First accepted request: persist the intent *before* anything
+                # is touched, then open a fixed, non-extendable window.
+                job_id = uuid.uuid4().hex
+                self.store.begin_pending(disk_id, job_id, target)
+                deadline = time.monotonic() + self.settings.batch_window_ms / 1000
+                batch = ResizeBatch(disk_id, job_id, target, deadline)
+                self.batches[disk_id] = batch
+                batched = False
+            else:
+                batched = True
+                if target > batch.highest_target:
+                    # Grow the durable reservation immediately on admission.
+                    self.store.update_pending_target(disk_id, batch.job_id, target)
+                    batch.highest_target = target
+
+            member_future: asyncio.Future = loop.create_future()
+            batch.members.append(_Member(target, target_mib, member_future))
+            log.info(
+                "admitted %s target=%s MiB job=%s batched=%s members=%d window_ms=%d",
+                disk_id,
+                target_mib,
+                batch.job_id,
+                batched,
+                len(batch.members),
+                self.settings.batch_window_ms,
+            )
+            if not batched:
+                # One waiter per batch: it sleeps out the fixed window and
+                # then launches the single worker.  It must not be shielded
+                # from cancellation here -- drain() awaits the worker itself.
+                asyncio.create_task(
+                    self._close_batch_when_due(batch),
+                    name=f"batch-window-{disk_id}-{batch.job_id}",
+                )
             return {
-                "job_id": job_id,
+                "job_id": batch.job_id,
                 "disk": disk_id,
                 "status": "accepted",
                 "resumed": False,
+                "batched": batched,
+                "batch_size": len(batch.members),
                 "target_mib": target_mib,
-            }, task
+            }, member_future
 
-    def _spawn(self, disk_id: str, job_id: str, target: int, resumed: bool) -> asyncio.Task:
+    async def _close_batch_when_due(self, batch: ResizeBatch) -> None:
+        """Sleep out the fixed window, then spawn the batch's single job."""
+        try:
+            await asyncio.sleep(batch.remaining())
+            async with self.lock:
+                if self.batches.get(batch.disk_id) is not batch:
+                    return  # superseded (e.g. shutdown); nothing to do
+                target = batch.highest_target
+                # The job stays pending in SQLite; remove only the open window
+                # so new requests get disk_busy while the tools are running.
+                del self.batches[batch.disk_id]
+                self._spawn(batch.disk_id, batch.job_id, target, resumed=False, batch=batch)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # pragma: no cover - defensive
+            log.exception("batch window for %s failed", batch.disk_id)
+
+    def _spawn(
+        self,
+        disk_id: str,
+        job_id: str,
+        target: int,
+        resumed: bool,
+        batch: Optional[ResizeBatch] = None,
+    ) -> asyncio.Task:
         previous = self.tasks.get(disk_id)
         if previous is not None and not previous.done():
             raise HTTPException(
@@ -558,15 +711,38 @@ class DiskResizeService:
                 detail={"error": "disk_busy", "message": f"{disk_id} worker still running"},
             )
         task = asyncio.create_task(
-            self._run_job(disk_id, job_id, target, resumed),
+            self._run_job(disk_id, job_id, target, resumed, batch),
             name=f"resize-{disk_id}-{job_id}",
         )
         self.tasks[disk_id] = task
         return task
 
+    def _notify_members(self, batch: Optional[ResizeBatch]) -> None:
+        """Wake every waiting member; the job row carries the outcome.
+
+        Futures are always completed normally (never with an exception) so a
+        disconnected member cannot leave an unretrieved exception behind, and
+        the HTTP handler can translate the persisted job status into the
+        structured ``resize_incomplete`` response (which also flags
+        resumability).
+        """
+        if batch is None:
+            return
+        for member in batch.members:
+            if not member.future.done():
+                member.future.set_result(None)
+
     # -- worker --------------------------------------------------------------
 
-    async def _run_job(self, disk_id: str, job_id: str, target: int, resumed: bool) -> None:
+    async def _run_job(
+        self,
+        disk_id: str,
+        job_id: str,
+        target: int,
+        resumed: bool,
+        batch: Optional[ResizeBatch] = None,
+    ) -> None:
+        """One truncate + one e2fsck + one resize2fs for the whole batch."""
         path = self.disks[disk_id]
         try:
             if self.settings.extend_delay_ms:
@@ -585,6 +761,7 @@ class DiskResizeService:
                     os._exit(137)
             ext4 = await asyncio.to_thread(ext4_capacity_bytes, path)
             if ext4 < target:
+                # Exactly one e2fsck and one resize2fs for every member.
                 out = await asyncio.to_thread(
                     fsck_and_resize, path, target, self.settings.command_timeout
                 )
@@ -606,8 +783,10 @@ class DiskResizeService:
                 self.store.mark_job(job_id, "pending", f"interrupted: {exc}")
             else:
                 self.store.finish_pending(disk_id, job_id, "failed", str(exc))
+            self._notify_members(batch)
             return
         self.store.finish_pending(disk_id, job_id, "succeeded", "resize2fs completed")
+        self._notify_members(batch)
 
     async def drain(self) -> None:
         pending = [t for t in self.tasks.values() if not t.done()]
@@ -688,13 +867,18 @@ def create_app(
 
     @app.post("/disks/{disk}/resize")
     async def post_resize(disk: str, body: ResizeRequest) -> dict:
-        """Accept, perform and report one resize.  Success is only returned
-        after resize2fs has finished and the new ext4 capacity was re-read."""
+        """Accept, coalesce and report one resize.
+
+        Concurrent requests for the same disk share one job; the response is
+        only sent after resize2fs has finished and the new ext4 capacity was
+        re-read.  Every successful response still names this request's own
+        target alongside the capacity read back.
+        """
         _check_disk(disk)
-        admission, task = await service.request_resize(disk, body.target_mib)
+        admission, done = await service.request_resize(disk, body.target_mib)
         # shield: if the client disconnects, the resize itself keeps running and
         # its outcome is recorded; the pending marker covers a hard crash.
-        await asyncio.shield(task)
+        await asyncio.shield(done)
         job = service.store.job(admission["job_id"]) or {}
         if job.get("status") != "succeeded":
             raise HTTPException(
@@ -708,13 +892,21 @@ def create_app(
                     "disk": service.disk_status(disk),
                 },
             )
+        result = service.disk_status(disk)
         return {
             "job_id": admission["job_id"],
             "disk": disk,
             "status": "succeeded",
             "resumed": admission["resumed"],
+            "batched": admission["batched"],
+            "batch_size": admission["batch_size"],
+            # This request's own application target, even if the shared job
+            # grew further for another batch member.
+            "requested_target_mib": body.target_mib,
             "target_mib": body.target_mib,
-            "result": service.disk_status(disk),
+            # Highest target the shared job actually grew to.
+            "job_target_mib": job.get("target_bytes", 0) // MIB,
+            "result": result,
         }
 
     return app

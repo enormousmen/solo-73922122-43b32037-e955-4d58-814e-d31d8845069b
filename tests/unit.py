@@ -66,7 +66,13 @@ class FakeFS:
         return self._load()[self.name_of(path)]
 
 
-def make_service(tmp: Path, quota: int = 160, crash_for: str | None = None, delay_ms: int = 0):
+def make_service(
+    tmp: Path,
+    quota: int = 160,
+    crash_for: str | None = None,
+    delay_ms: int = 0,
+    batch_window_ms: int = 0,
+):
     data = tmp / "data"
     data.mkdir(parents=True, exist_ok=True)
     images = {}
@@ -87,6 +93,7 @@ def make_service(tmp: Path, quota: int = 160, crash_for: str | None = None, dela
         crash_after_extend_for=crash_for,
         command_timeout=30,
         extend_delay_ms=delay_ms,
+        batch_window_ms=batch_window_ms,
     )
     fs = FakeFS(images)
     # fake ext4 capacity is already set up for a fresh directory; on restart
@@ -215,11 +222,13 @@ def test_crash_before_extend_releases_reservation(tmp: Path) -> None:
 
 def test_per_disk_requests_are_independent(tmp: Path) -> None:
     async def body():
-        svc, fs = make_service(tmp, quota=160, delay_ms=0)
-        (_, t1), (_, t2) = await asyncio.gather(
+        # A real window keeps both requests admitted before either worker
+        # starts; the two disks still get independent, concurrent jobs.
+        svc, fs = make_service(tmp, quota=160, batch_window_ms=100)
+        (_, f1), (_, f2) = await asyncio.gather(
             svc.request_resize("disk1", 80), svc.request_resize("disk2", 64)
         )
-        await asyncio.gather(t1, t2)
+        await asyncio.gather(f1, f2)
         assert svc.disk_status("disk1")["ext4_capacity_mib"] == 80
         assert svc.disk_status("disk2")["ext4_capacity_mib"] == 64
         svc.store.close()
@@ -246,6 +255,134 @@ def test_validation(tmp: Path) -> None:
     asyncio.run(body())
 
 
+def test_concurrent_requests_coalesce_into_one_job(tmp: Path) -> None:
+    async def body():
+        # A wide window so every request lands before it closes.
+        svc, fs = make_service(tmp, quota=160, batch_window_ms=500)
+        p1, f1 = await svc.request_resize("disk1", 80)
+        p2, f2 = await svc.request_resize("disk1", 64)   # smaller, still valid
+        p3, f3 = await svc.request_resize("disk1", 96)   # raises the maximum
+        assert p1["batched"] is False and p1["batch_size"] == 1
+        assert p2["batched"] is True and p2["batch_size"] == 2
+        assert p3["batched"] is True and p3["batch_size"] == 3
+        # All three share the single job id.
+        assert p1["job_id"] == p2["job_id"] == p3["job_id"]
+        assert len(svc.store.jobs_for("disk1")) == 1
+        # The reservation already follows the highest target.
+        d1 = svc.disk_status("disk1")
+        assert d1["quota_charge_mib"] == 96 and d1["image_length_mib"] == 32
+        await asyncio.gather(f1, f2, f3)
+        d1 = svc.disk_status("disk1")
+        assert d1["image_length_mib"] == 96 and d1["ext4_capacity_mib"] == 96
+        assert d1["pending_job_id"] is None
+        # One batch -> one job row, one truncate, one (fake) resize2fs.
+        assert len(svc.store.jobs_for("disk1")) == 1
+        assert svc.store.jobs_for("disk1")[0]["target_bytes"] == 96 * MIB
+        svc.store.close()
+
+    asyncio.run(body())
+
+
+def test_quota_overflow_refuses_only_that_application(tmp: Path) -> None:
+    async def body():
+        svc, fs = make_service(tmp, quota=160, batch_window_ms=500)
+        # disk1 batch targets 80 MiB; disk2 rests at 32 -> room for disk1 is
+        # 160 - 32 = 128 MiB.
+        p1, f1 = await svc.request_resize("disk1", 80)
+        # Joining with 144 would need 144 + 32 = 176 > 160: refused alone.
+        try:
+            await svc.request_resize("disk1", 144)
+            raise AssertionError("expected 409 quota_exceeded")
+        except main.HTTPException as exc:
+            assert exc.status_code == 409
+            assert exc.detail["error"] == "quota_exceeded"
+        # The batch keeps its reservation at 80 and still accepts a smaller one.
+        p2, f2 = await svc.request_resize("disk1", 72)
+        assert p2["job_id"] == p1["job_id"] and p2["batched"] is True
+        d1 = svc.disk_status("disk1")
+        assert d1["quota_charge_mib"] == 80
+        await asyncio.gather(f1, f2)
+        d1 = svc.disk_status("disk1")
+        assert d1["image_length_mib"] == 80 and d1["ext4_capacity_mib"] == 80
+        # Exactly one job exists; the rejected application created nothing.
+        assert len(svc.store.jobs_for("disk1")) == 1
+        svc.store.close()
+
+    asyncio.run(body())
+
+
+def test_request_after_window_closes_gets_disk_busy_then_new_batch(tmp: Path) -> None:
+    async def body():
+        svc, fs = make_service(tmp, quota=256, batch_window_ms=80, delay_ms=300)
+        p1, f1 = await svc.request_resize("disk1", 64)
+        await asyncio.sleep(0.25)  # window closed, worker now running
+        try:
+            await svc.request_resize("disk1", 80)
+            raise AssertionError("expected 409 disk_busy")
+        except main.HTTPException as exc:
+            assert exc.status_code == 409 and exc.detail["error"] == "disk_busy"
+        await f1
+        # After the job settles, a fresh request opens a brand-new batch/job.
+        p2, f2 = await svc.request_resize("disk1", 96)
+        assert p2["batched"] is False and p2["job_id"] != p1["job_id"]
+        await f2
+        assert svc.disk_status("disk1")["ext4_capacity_mib"] == 96
+        svc.store.close()
+
+    asyncio.run(body())
+
+
+def test_window_is_not_extended_by_later_arrivals(tmp: Path) -> None:
+    async def body():
+        svc, fs = make_service(tmp, quota=256, batch_window_ms=150)
+        p1, f1 = await svc.request_resize("disk1", 64)
+        await asyncio.sleep(0.1)
+        # Arrives 100 ms into a 150 ms window; must not push the deadline.
+        p2, f2 = await svc.request_resize("disk1", 80)
+        batch = svc.batches["disk1"]
+        deadline_at_join = batch.deadline
+        await asyncio.sleep(0.02)
+        assert batch.deadline == deadline_at_join  # immutable deadline
+        await asyncio.gather(f1, f2)
+        assert svc.disk_status("disk1")["ext4_capacity_mib"] == 80
+        svc.store.close()
+
+    asyncio.run(body())
+
+
+def test_failed_resize_leaves_resumable_pending_and_wakes_members(tmp: Path) -> None:
+    async def body():
+        svc, fs = make_service(tmp, quota=256, batch_window_ms=100)
+        original_resize = main.fsck_and_resize
+        try:
+            def boom(path, target, timeout):
+                # The file was already extended, so the reservation must
+                # survive as a resumable pending job.
+                raise RuntimeError("simulated resize2fs failure")
+
+            main.fsck_and_resize = boom
+            p1, f1 = await svc.request_resize("disk1", 64)
+            p2, f2 = await svc.request_resize("disk1", 80)
+            # Futures complete normally; the failure is reported via the job row.
+            await asyncio.gather(f1, f2)
+            job = svc.store.job(p1["job_id"])
+            assert job["status"] == "pending"  # resumable, not a hard failure
+            d1 = svc.disk_status("disk1")
+            assert d1["pending_job_id"] == p1["job_id"]
+            assert d1["quota_charge_mib"] == 80 and d1["image_length_mib"] == 80
+            # Same target resumes the original job.
+            main.fsck_and_resize = fs.resize
+            p3, f3 = await svc.request_resize("disk1", 80)
+            assert p3["resumed"] is True and p3["job_id"] == p1["job_id"]
+            await f3
+            assert svc.disk_status("disk1")["ext4_capacity_mib"] == 80
+        finally:
+            main.fsck_and_resize = original_resize
+        svc.store.close()
+
+    asyncio.run(body())
+
+
 TESTS = [
     test_in_flight_charged_at_target,
     test_refusal_does_not_touch_image,
@@ -254,6 +391,11 @@ TESTS = [
     test_crash_before_extend_releases_reservation,
     test_per_disk_requests_are_independent,
     test_validation,
+    test_concurrent_requests_coalesce_into_one_job,
+    test_quota_overflow_refuses_only_that_application,
+    test_request_after_window_closes_gets_disk_busy_then_new_batch,
+    test_window_is_not_extended_by_later_arrivals,
+    test_failed_resize_leaves_resumable_pending_and_wakes_members,
 ]
 
 

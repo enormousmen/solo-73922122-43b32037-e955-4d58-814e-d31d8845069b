@@ -447,12 +447,138 @@ def scenario_crash_resume(work: Path, seed: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Scenario 3: concurrent requests for one disk coalesce into one job
+# ---------------------------------------------------------------------------
+
+
+def scenario_coalescing(work: Path, seed: Path) -> None:
+    print("\n=== scenario 3: concurrent same-disk requests coalesce into one job ===")
+    data = work / "s3b" / "data"
+    data.mkdir(parents=True)
+    build_images(data, seed)
+    d1, d2 = data / "disk1.ext4", data / "disk2.ext4"
+
+    before = image_snapshot(d1, d2)
+    # 32 + 32 used at rest; disk1 may grow to at most 128 MiB (128 + 32 = 160).
+    svc = Service(
+        data,
+        work / "s3b" / "state" / "state.db",
+        quota=160,
+        extra_env={"DISK_BATCH_WINDOW_MS": "800", "DISK_EXTEND_DELAY_MS": "1500"},
+    )
+    try:
+        wait_ready()
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            # First request blocks until the shared job finishes; the others
+            # are fired while its 800 ms window is still open.
+            f_first = pool.submit(http, "POST", "/disks/disk1/resize", {"target_mib": 64})
+            time.sleep(0.2)
+            f_small = pool.submit(http, "POST", "/disks/disk1/resize", {"target_mib": 48})
+            # 144 + 32 > 160: this application alone is refused mid-window.
+            rej_status, rej_body = http(
+                "POST", "/disks/disk1/resize", {"target_mib": 144}
+            )
+            f_high = pool.submit(http, "POST", "/disks/disk1/resize", {"target_mib": 96})
+            time.sleep(0.2)
+
+            # Window still open: one shared job, reservation already at the max.
+            _, during = http("GET", "/disks")
+            d1_during = next(d for d in during["disks"] if d["disk"] == "disk1")
+            check(
+                "the open batch reserves its highest target immediately",
+                d1_during["in_flight"] is True and d1_during["quota_charge_mib"] == 96,
+                d1_during,
+            )
+            check(
+                "an over-quota arrival is refused on its own mid-window",
+                rej_status == 409
+                and isinstance(rej_body, dict)
+                and rej_body["detail"]["error"] == "quota_exceeded",
+                rej_body,
+            )
+
+            # While the single job runs (after the window closes) a new request
+            # for the same disk is reported busy.
+            time.sleep(0.7)
+            busy_status, busy_body = http(
+                "POST", "/disks/disk1/resize", {"target_mib": 112}
+            )
+
+            r_first, r_small, r_high = f_first.result(), f_small.result(), f_high.result()
+
+        check(
+            "new work on the disk while the job runs is 409 disk_busy",
+            busy_status == 409 and busy_body["detail"]["error"] == "disk_busy",
+            busy_body,
+        )
+
+        bodies = [r_first[1], r_small[1], r_high[1]]
+        check(
+            "all three members share one job id and report success",
+            r_first[0] == r_small[0] == r_high[0] == 200
+            and len({b["job_id"] for b in bodies}) == 1
+            and all(b["status"] == "succeeded" for b in bodies),
+            [(r[0], r[1].get("job_id", "")[:8]) for r in (r_first, r_small, r_high)],
+        )
+        check(
+            "each response keeps its own requested target",
+            [b["requested_target_mib"] for b in bodies] == [64, 48, 96],
+            [b["requested_target_mib"] for b in bodies],
+        )
+        check(
+            "the shared job grew to the highest target",
+            all(b["job_target_mib"] == 96 for b in bodies)
+            and all(b["result"]["ext4_capacity_mib"] == 96 for b in bodies)
+            and all(b["result"]["image_length_mib"] == 96 for b in bodies),
+            {b["requested_target_mib"]: (b["job_target_mib"], b["result"]["ext4_capacity_mib"])
+             for b in bodies},
+        )
+        check(
+            "only the first member opened the batch; the rest joined",
+            bodies[0]["batched"] is False
+            and [b["batch_size"] for b in bodies] == [1, 2, 3]
+            and bodies[1]["batched"] is True
+            and bodies[2]["batched"] is True,
+            [(b["batched"], b["batch_size"]) for b in bodies],
+        )
+
+        _, jobs = http("GET", "/disks/disk1/jobs")
+        check(
+            "the whole batch produced exactly one job row",
+            len(jobs["jobs"]) == 1 and jobs["jobs"][0]["status"] == "succeeded",
+            [(j["job_id"][:8], j["status"], j["target_bytes"] // MIB) for j in jobs["jobs"]],
+        )
+
+        # The refused 144 MiB application changed nothing, and the quota now
+        # charges disk1 at its real 96 MiB length.
+        status, final = http("GET", "/disks")
+        by_id = {d["disk"]: d for d in final["disks"]}
+        check(
+            "final capacities and quota match the single job",
+            by_id["disk1"]["image_length_mib"] == 96
+            and by_id["disk1"]["ext4_capacity_mib"] == 96
+            and by_id["disk2"]["image_length_mib"] == 32
+            and final["used_mib"] == 128,
+            {k: (v["image_length_mib"], v["ext4_capacity_mib"]) for k, v in by_id.items()},
+        )
+        check(
+            "original files survived the coalesced resize",
+            snapshot_files_equal(before, image_snapshot(d1, d2)),
+            "sha256 of every file compared",
+        )
+    finally:
+        svc.stop()
+
+
+# ---------------------------------------------------------------------------
 # Extra: validation of the "whole MiB" and unknown-disk behaviour
 # ---------------------------------------------------------------------------
 
 
 def scenario_validation(work: Path, seed: Path) -> None:
-    print("\n=== scenario 3: request validation ===")
+    print("\n=== scenario 4: request validation ===")
     data = work / "s3" / "data"
     data.mkdir(parents=True)
     build_images(data, seed)
@@ -488,6 +614,7 @@ def main() -> int:
     try:
         scenario_quota_competition(work, seed)
         scenario_crash_resume(work, seed)
+        scenario_coalescing(work, seed)
         scenario_validation(work, seed)
     except Exception:
         traceback.print_exc()

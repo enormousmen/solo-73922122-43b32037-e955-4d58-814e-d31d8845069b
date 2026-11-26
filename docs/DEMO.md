@@ -190,10 +190,141 @@ used/quota MiB: 128.0 / 160
 
 ---
 
+## 场景 C：同盘并发合批、超额只拒当次、作业期报忙
+
+```bash
+./scripts/demo-batch.sh
+```
+
+脚本以 `DISK_BATCH_WINDOW_MS=800`、`DISK_EXTEND_DELAY_MS=1500` 启动：首单开启 800 ms
+固定窗口（后来的请求不延长它），窗口关闭后唯一的作业还要跑 1.5 s，期间同盘新单报忙。
+配额 160 MiB，disk1 的可用上限是 160 − 32（disk2）= 128 MiB。
+
+### 请求序列
+
+```bash
+# 1) 首单：disk1 目标 64 MiB，开启合批窗口
+curl -s -X POST localhost:8000/disks/disk1/resize \
+     -H 'content-type: application/json' -d '{"target_mib": 64}' &
+sleep 0.25
+
+# 2) 较小的有效目标 48 MiB 直接入批
+curl -s -X POST localhost:8000/disks/disk1/resize \
+     -H 'content-type: application/json' -d '{"target_mib": 48}' &
+
+# 3) 144 MiB 需要 144 + 32 > 160：只拒这一单，批内其它成员不受影响
+curl -s -X POST localhost:8000/disks/disk1/resize \
+     -H 'content-type: application/json' -d '{"target_mib": 144}'
+
+# 4) 96 MiB 入批，把整批的最高目标抬到 96（预占立即更新）
+curl -s -X POST localhost:8000/disks/disk1/resize \
+     -H 'content-type: application/json' -d '{"target_mib": 96}' &
+wait
+
+# 5) 窗口已关、唯一作业运行中：同盘新单 409 disk_busy
+sleep 0.7
+curl -s -X POST localhost:8000/disks/disk1/resize \
+     -H 'content-type: application/json' -d '{"target_mib": 112}'
+```
+
+### 实测输出（节选）
+
+```
+== 2) open a batch on disk1 with target 64 MiB ==
+-- an over-quota application (144 MiB needs 144+32 > 160) is refused alone:
+HTTP 409
+{
+    "detail": {
+        "error": "quota_exceeded",
+        "message": "request would exceed the shared quota",
+        "quota_mib": 160,
+        "used_mib": 96.0,
+        "requested_target_mib": 144,
+        "batch_highest_target_mib": 64,
+        "available_mib": 128
+    }
+}
+-- reservation already follows the highest accepted target (96):
+  quota 160 MiB, used 128.0 MiB, free 32.0 MiB
+  disk1: image 32 MiB, ext4 32 MiB, charged 96 MiB, in_flight True
+  disk2: image 32 MiB, ext4 32 MiB, charged 32 MiB, in_flight False
+
+== 3) after the window closes the single job is running: new work is busy ==
+HTTP 409
+{
+    "detail": {
+        "error": "disk_busy",
+        "message": "disk1 already has job bf1b24c3f720424998648cf0667f2c6f in flight",
+        "pending_target_mib": 96
+    }
+}
+
+== 4) all three members succeed through ONE job ==
+-- m1:
+{'job_id': 'bf1b24c3...', 'status': 'succeeded', 'batched': False, 'batch_size': 1,
+ 'requested_target_mib': 64, 'job_target_mib': 96}
+  read-back: 96 MiB file / 96 MiB ext4
+-- m2:
+{'job_id': 'bf1b24c3...', 'status': 'succeeded', 'batched': True, 'batch_size': 2,
+ 'requested_target_mib': 48, 'job_target_mib': 96}
+  read-back: 96 MiB file / 96 MiB ext4
+-- m3:
+{'job_id': 'bf1b24c3...', 'status': 'succeeded', 'batched': True, 'batch_size': 3,
+ 'requested_target_mib': 96, 'job_target_mib': 96}
+  read-back: 96 MiB file / 96 MiB ext4
+
+== 5) exactly one job row, final state and content check ==
+1 job(s): [('bf1b24c3', 'succeeded', 96)]
+  quota 160 MiB, used 128.0 MiB, free 32.0 MiB
+  disk1: image 96 MiB, ext4 96 MiB, charged 96 MiB, in_flight False
+```
+
+要点：
+
+- 三个响应共用同一个 `job_id`，`/disks/disk1/jobs` 只有**一笔** job 行；
+- 每个成功响应都带自己的 `requested_target_mib`（64/48/96），而 `job_target_mib` 与
+  读回的 `ext4_capacity_mib` 都是批内最高目标 96；
+- 服务日志显示整批只执行了 **一次 `e2fsck -f -y` 和一次 `resize2fs`**（`dumpe2fs`
+  仅用于状态查询与读回校验）；
+- 144 MiB 那单被拒后，镜像与 ext4 容量都没有变化，预占停在 96 MiB。
+
+### 合批作业中断后续做
+
+合批窗口里每接受一个更高目标，SQLite 中同一 job 行的 pending 目标都会立刻更新到最高值。
+若进程在 `truncate` 之后、`resize2fs` 之前退出（`DISK_CRASH_AFTER_EXTEND=disk1`），
+重启后该盘按最高目标计费且保持 `in_flight`；再次提交**该最高目标**即复用原 job id
+`resumed=true` 续做，提交其它目标仍是 `409 disk_busy`。实测（真实镜像，3 个成员
+64/48/96 MiB 合批后触发崩溃）：
+
+```
+crash-phase responses: [(0, 'RemoteDisconnected'), (0, 'RemoteDisconnected'), (0, 'RemoteDisconnected')]
+exit code: 137
+file length MiB: 96
+after restart: {'image_length_mib': 96, 'ext4_capacity_mib': 32,
+                'pending_target_mib': 96, 'quota_charge_mib': 96, 'in_flight': True}
+different target -> 409 disk_busy
+resume same target -> 200 {'status': 'succeeded', 'resumed': True, 'job_target_mib': 96}
+jobs: [('87225f49', 'succeeded', 96)]
+final disk1: {'image_length_mib': 96, 'ext4_capacity_mib': 96, 'pending_job_id': None}
+```
+
+---
+
 ## 不启动脚本、只用 Compose 的等价做法
 
 ```bash
 docker compose up -d --build
+
+# 场景 C 的合批：把窗口调大后并发提交同盘请求
+DISK_BATCH_WINDOW_MS=800 DISK_EXTEND_DELAY_MS=1500 docker compose up -d --force-recreate
+for t in 64 48 96; do
+  curl -s -X POST localhost:8000/disks/disk1/resize \
+       -H 'content-type: application/json' -d "{\"target_mib\": $t}" &
+  sleep 0.15
+done
+wait
+curl -s localhost:8000/disks/disk1/jobs | jq '.jobs[] | {job_id, status, target_bytes}'
+docker compose up -d --force-recreate        # 恢复默认窗口（变量回到 .env）
 
 # 场景 B 的中断：先带故障注入启动，触发后再正常启动
 DISK_CRASH_AFTER_EXTEND=disk1 docker compose up -d --force-recreate
@@ -204,3 +335,4 @@ curl -X POST localhost:8000/disks/disk1/resize -H 'content-type: application/jso
 ```
 
 `DISK_EXTEND_DELAY_MS=2000` 同理可在 Compose 下放大“在途”窗口，方便并发演示。
+合批窗口由 `DISK_BATCH_WINDOW_MS` 控制（默认 100 ms），配在 `.env` 或 compose 环境段均可。
